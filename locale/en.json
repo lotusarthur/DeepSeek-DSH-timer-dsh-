@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Countdown",
+    "description": "Adds a countdown to the composer tool row. Pick a preset or enter a duration to interrupt the active turn at zero. Choosing while the AI is idle arms the countdown until the next message is sent; it starts at the turn start. The last chosen tier is remembered and reused for later turns in that session. While active, the countdown task and total duration are included in the model's runtime context, and the model can call countdown_status for remaining time. The countdown ends when the current turn ends. The model can also limit how long its next tool call may run, so a runaway script is aborted without ending the turn."
+  }
+}
