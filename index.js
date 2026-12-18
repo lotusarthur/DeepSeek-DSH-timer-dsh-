@@ -9,9 +9,14 @@
  * instead of receiving periodic reminders. At zero it cancels the active turn.
  * `tool_countdown` arms a one-shot cooperative deadline for the next matching
  * tool dispatch, so a runaway program can be stopped without ending the turn.
+ * `subagent_countdown` lets a live parent arm that same wall-clock limit for
+ * one running direct child. At zero only the child's turn is cancelled, and
+ * the child runtime reports the timeout back to the parent.
  * A conversation countdown ends on its own when the Agent finishes the current
  * turn; it never carries over to interrupt a later turn.
  */
+import { randomUUID } from 'node:crypto'
+
 export const name = 'dsh-countdown'
 export const inject = ['agents', 'tools', 'sessionProjections']
 
@@ -25,6 +30,7 @@ const TOOL_COUNTDOWN_CODE = 'TOOL_COUNTDOWN'
 const MIN_DURATION_MS = 1_000
 const MAX_DURATION_MS = 24 * 60 * 60 * 1000
 const MAX_TOOL_SECONDS = 24 * 60 * 60
+const SUBAGENT_TIMEOUT_TOOL_NAME = 'subagent_countdown'
 
 const TOOL_DESCRIPTION = [
   'Arm or clear a time limit for a tool call.',
@@ -69,7 +75,7 @@ const TOOL_OUTPUT_SCHEMA = {
 }
 
 const STATUS_TOOL_DESCRIPTION = [
-  'Read the conversation countdown set by the user.',
+  'Read the active countdown for this conversation, whether the user or a parent agent set it.',
   'Returns whether it is running, elapsed and remaining time, and the total duration.',
   'Call this when the remaining time actually affects your plan, for example before long-running work. Do not call it merely to repeat the total duration that is already in your runtime context.',
   'The countdown ends when the current turn ends and does not carry over to a later turn.',
@@ -85,6 +91,47 @@ const STATUS_OUTPUT_SCHEMA = {
     remainingSeconds: { type: 'number' },
     totalSeconds: { type: 'number' },
     elapsedSeconds: { type: 'number' },
+    message: { type: 'string' },
+  },
+}
+
+const SUBAGENT_TOOL_DESCRIPTION = [
+  'Arm or cancel a hard wall-clock limit for one running direct subagent\'s current turn.',
+  'Call it after starting the subagent, using the agent name returned by subagent or list_agents.',
+  'At zero, the harness interrupts only that subagent\'s turn, and the subagent runtime reports the timeout to the parent.',
+  'The limit starts when this tool arms it and is cleared when the subagent turn ends; it never carries over to a later turn.',
+  'Only the live direct parent can control the limit. It does not affect the caller or its other subagents.',
+].join(' ')
+
+const SUBAGENT_TOOL_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['action', 'agent'],
+  properties: {
+    action: {
+      type: 'string',
+      enum: ['arm', 'cancel'],
+      description: 'Arm a new limit, or cancel the one currently armed for this subagent.',
+    },
+    agent: {
+      type: 'string',
+      description: 'Full name of a direct subagent in the caller\'s tree, such as "worker-a", or its Session id.',
+    },
+    seconds: {
+      type: 'number',
+      description: 'Required when action is "arm". Positive seconds from 1 to 86400; for example, 240 gives the subagent four minutes.',
+    },
+  },
+}
+
+const SUBAGENT_TOOL_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['status', 'agent', 'seconds', 'message'],
+  properties: {
+    status: { type: 'string', enum: ['armed', 'cancelled', 'none'] },
+    agent: { type: 'string' },
+    seconds: { type: 'number' },
     message: { type: 'string' },
   },
 }
@@ -175,8 +222,11 @@ function secondsText(ms) {
   return Number.isInteger(seconds) ? String(seconds) : String(Number(seconds.toFixed(3)))
 }
 
-function countdownContextText(durationMs) {
+function countdownContextText(durationMs, setter = 'user') {
   const seconds = secondsText(durationMs)
+  if (setter === 'subagent') {
+    return `Subagent countdown: your parent agent set a ${formatCountdown(durationMs)} (${seconds} second${seconds === '1' ? '' : 's'}) limit for this turn. At zero, the harness will interrupt your turn. This limit applies only to this turn and does not carry over to a later turn. Call ${STATUS_TOOL_NAME} when the remaining time affects your plan; no periodic reminders are sent.`
+  }
   return `Conversation countdown: the user set a ${formatCountdown(durationMs)} (${seconds} second${seconds === '1' ? '' : 's'}) limit. This is the current countdown and replaces any earlier one. At zero, the harness will interrupt the current turn if it is still running. The countdown ends when the current turn ends and does not carry over to a later turn. Call ${STATUS_TOOL_NAME} when the remaining time affects your plan; no periodic reminders are sent.`
 }
 
@@ -321,7 +371,7 @@ export const countdownProjection = {
 export async function apply(ctx) {
   const projection = await ctx.sessionProjections.register(countdownProjection)
 
-  /** @type {Map<string, { durationMs: number, startedAt: number, endsAt: number, timeout: ReturnType<typeof setTimeout> }>} */
+  /** @type {Map<string, { durationMs: number, startedAt: number, endsAt: number, timeout: ReturnType<typeof setTimeout>, source: 'conversation' | 'subagent', ownerSessionId?: string, agentName?: string }>} */
   const chatTimers = new Map()
   /** @type {Map<string, { seconds: number, durationMs: number, tool: string | undefined, armedAt: number }>} */
   const armedToolCountdowns = new Map()
@@ -356,10 +406,42 @@ export async function apply(ctx) {
       agent.cancel({ kind: 'hook', reason: 'countdown elapsed' })
     } catch (error) {
       warn('could not interrupt the active turn', error)
+      return
+    }
+    if (entry.source === 'subagent') notifySubagentTimeout(sessionId, entry)
+  }
+
+  function notifySubagentTimeout(sessionId, entry) {
+    const parent = entry.ownerSessionId === undefined ? undefined : ctx.agents.get(entry.ownerSessionId)
+    if (parent === undefined) return
+    const name = entry.agentName ?? sessionId
+    const limit = formatCountdown(entry.durationMs)
+    const summary = `Subagent ${name} timed out after ${limit}.`
+    const message = {
+      id: randomUUID(),
+      role: 'user',
+      content: [{
+        type: 'text',
+        text: `Subagent timeout: ${name} did not finish within its ${limit} countdown limit. Its current turn was interrupted; the task is not complete.`,
+      }],
+      source: {
+        kind: 'subagent-timeout',
+        form: 'notice',
+        summary,
+        senderSessionId: sessionId,
+        stopReason: 'aborted',
+      },
+    }
+    try {
+      // Steer a busy parent at its next step; wake an idle parent as a new turn.
+      if (parent.status === 'running') parent.steer(message)
+      else parent.followup(message)
+    } catch (error) {
+      warn('could not notify the subagent parent about the timeout', error)
     }
   }
 
-  function scheduleChatTimer(sessionId, durationMs, startedAt) {
+  function scheduleChatTimer(sessionId, durationMs, startedAt, source = 'conversation', ownerSessionId, agentName) {
     const now = Date.now()
     const endsAt = startedAt + durationMs
     if (!Number.isFinite(durationMs) || durationMs < MIN_DURATION_MS || durationMs > MAX_DURATION_MS) return null
@@ -371,6 +453,9 @@ export async function apply(ctx) {
       startedAt,
       endsAt,
       timeout: undefined,
+      source,
+      ownerSessionId,
+      agentName,
     }
     entry.timeout = setTimeout(() => onExpire(sessionId, entry), endsAt - now)
     chatTimers.set(sessionId, entry)
@@ -407,7 +492,7 @@ export async function apply(ctx) {
       text: ({ agent }) => {
         if (agent === undefined) return ''
         const timer = chatTimers.get(agent.session.id)
-        return timer === undefined ? '' : countdownContextText(timer.durationMs)
+        return timer === undefined ? '' : countdownContextText(timer.durationMs, timer.source === 'subagent' ? 'subagent' : 'user')
       },
     })
   })
@@ -524,6 +609,96 @@ export async function apply(ctx) {
     },
   }
   ctx.effect(() => ctx.tools.register(statusToolDefinition), 'dsh-countdown: status tool')
+
+  const subagentToolDefinition = {
+    name: SUBAGENT_TIMEOUT_TOOL_NAME,
+    host: 'independent',
+    description: SUBAGENT_TOOL_DESCRIPTION,
+    parameters: SUBAGENT_TOOL_PARAMETERS,
+    output: {
+      schema: SUBAGENT_TOOL_OUTPUT_SCHEMA,
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    async execute(args, exec) {
+      const caller = exec.agent
+      if (caller === undefined) throw new Error(`${SUBAGENT_TIMEOUT_TOOL_NAME} requires a calling agent`)
+      if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+        throw new Error(`${SUBAGENT_TIMEOUT_TOOL_NAME} arguments must be an object`)
+      }
+      const action = args.action
+      if (action !== 'arm' && action !== 'cancel') {
+        throw new Error(`${SUBAGENT_TIMEOUT_TOOL_NAME}: action must be "arm" or "cancel"`)
+      }
+      if (typeof args.agent !== 'string' || args.agent.trim() === '') {
+        throw new Error(`${SUBAGENT_TIMEOUT_TOOL_NAME}: agent must be a non-empty name or Session id`)
+      }
+      const subagents = ctx.get('subagents')
+      if (subagents === undefined) {
+        throw new Error(`${SUBAGENT_TIMEOUT_TOOL_NAME} requires the subagent runtime`)
+      }
+
+      const reference = args.agent.trim()
+      const targetId = await subagents.resolveName(caller, reference, exec.signal)
+      if (targetId === caller.id) {
+        throw new Error(`${SUBAGENT_TIMEOUT_TOOL_NAME} cannot target the calling agent itself`)
+      }
+      // Resolve by name inside the tree, then authorize against the durable
+      // catalog rather than accepting an arbitrary live Session id.
+      const descendants = await subagents.listDescendants(caller.id, exec.signal)
+      const directChild = descendants.some(row => row.kind === 'child' && row.id === targetId && row.depth === 1)
+      if (!directChild) {
+        throw new Error(`${SUBAGENT_TIMEOUT_TOOL_NAME}: "${reference}" is not a direct subagent of the caller`)
+      }
+
+      if (action === 'cancel') {
+        const active = chatTimers.get(targetId)
+        if (active?.source !== 'subagent') {
+          return {
+            status: 'none',
+            agent: reference,
+            seconds: 0,
+            message: `No parent-armed countdown is active for subagent ${reference}.`,
+          }
+        }
+        clearChatTimer(targetId)
+        return {
+          status: 'cancelled',
+          agent: reference,
+          seconds: 0,
+          message: `Subagent countdown cancelled for ${reference}; its running turn was not stopped.`,
+        }
+      }
+
+      const target = ctx.agents.get(targetId)
+      if (target === undefined || target.status !== 'running') {
+        throw new Error(`${SUBAGENT_TIMEOUT_TOOL_NAME}: subagent "${reference}" is not running`)
+      }
+      const seconds = args.seconds
+      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 1 || seconds > MAX_TOOL_SECONDS) {
+        throw new Error(`${SUBAGENT_TIMEOUT_TOOL_NAME}: seconds must be a number from 1 to ${MAX_TOOL_SECONDS}`)
+      }
+      const active = chatTimers.get(targetId)
+      if (active !== undefined && active.source !== 'subagent') {
+        throw new Error(`${SUBAGENT_TIMEOUT_TOOL_NAME}: subagent "${reference}" has a user-controlled countdown; it was not replaced`)
+      }
+      const entry = scheduleChatTimer(
+        targetId, Math.round(seconds * 1000), Date.now(), 'subagent', caller.id, reference,
+      )
+      if (entry === null) throw new Error(`${SUBAGENT_TIMEOUT_TOOL_NAME}: countdown could not be armed`)
+      return {
+        status: 'armed',
+        agent: reference,
+        seconds,
+        message: `Subagent countdown armed for ${reference}: ${formatCountdown(entry.durationMs)} from now. If its current turn is still running at zero, only that subagent will be interrupted and its parent will receive a timeout notice.`,
+      }
+    },
+  }
+  ctx.inject(['subagents'], (subagentCtx) => {
+    subagentCtx.effect(
+      () => subagentCtx.tools.register(subagentToolDefinition),
+      'dsh-countdown: subagent timeout tool',
+    )
+  })
 
   async function aroundTool(exec, next) {
     const agent = exec.agent
